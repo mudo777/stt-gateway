@@ -1,0 +1,35 @@
+# secrets / credentials
+.env
+*.env
+!.env.example
+api_key
+ts_colab_authkey
+*oauth*.json
+*credentials*.json
+*token*.json
+client_secret*.json
+runtime_state.json
+folder_cache.json
+outbox-status.json
+
+# runtime data
+jobs/
+outbox/
+sent/
+logs/
+cache/
+*.log
+*.tgz
+burst_report.json
+res_*.json
+*.wav
+*.mp3
+*.m4a
+*.flac
+
+# python
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.bak*

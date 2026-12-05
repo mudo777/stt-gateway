@@ -1,0 +1,20 @@
+[Unit]
+Description=STT gateway (OpenAI-compatible, Colab GPU runtime on demand)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stt
+WorkingDirectory=/opt/stt-gateway
+EnvironmentFile=/etc/stt-gateway.env
+ExecStart=/opt/stt-gateway/venv/bin/python /opt/stt-gateway/gateway/gateway.py
+Restart=on-failure
+RestartSec=5
+# ensure the Colab runtime is deleted on stop
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

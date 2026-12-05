@@ -1,0 +1,18 @@
+[Unit]
+Description=STT gateway status page (read-only)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stt
+WorkingDirectory=/opt/stt-gateway/status
+EnvironmentFile=/etc/stt-gateway.env
+ExecStart=/opt/stt-gateway/venv/bin/python /opt/stt-gateway/status/status.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

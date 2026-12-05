@@ -1,0 +1,18 @@
+[Unit]
+Description=Upload transcription JSON from the outbox to Google Drive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stt
+WorkingDirectory=/opt/stt-gateway/drive-upload
+EnvironmentFile=/etc/stt-gateway.env
+ExecStart=/opt/stt-gateway/venv/bin/python /opt/stt-gateway/drive-upload/upload_drive.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

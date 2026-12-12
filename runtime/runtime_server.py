@@ -1,61 +1,152 @@
-"""Runs INSIDE the Colab runtime. Haas-ja-v1.0 (+ Nemotron-3-Diarization via diar_worker.py) behind a tiny HTTP API on 127.0.0.1:9000.
+"""Runs INSIDE the Colab runtime. Cohere Transcribe 2.0 (+ Nemotron-3-Diarization via diar_worker.py) behind a tiny HTTP API on 127.0.0.1:9000.
 
 POST /transcribe?ext=wav[&diarize=1][&req=ID]   body = raw audio
   -> {text, duration, elapsed, segments:[{start,end,text,speaker?}], diarized: bool, diar_error?, diar_elapsed?}
 GET  /progress/<req>  -> {processed_seconds, duration}
 GET  /stats  -> {ok, vram_used_mb, vram_total_mb, gpu_util_pct, temp_c?, power_w?}  (nvidia-smi; no model access)
 """
-import asyncio, json, math, os, re, subprocess, tempfile, time, threading, traceback
+import asyncio, json, math, os, re, subprocess, tempfile, time, threading, traceback, zlib
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 import numpy as np
-import haas_asr
+import soundfile as sf
+import torch
 from fastapi import FastAPI, Request, Header, HTTPException
 import uvicorn
 
+MODEL_ID = os.environ.get("ASR_MODEL", "CohereLabs/cohere-transcribe-2.0")
+MODEL_REV = os.environ.get("ASR_REV", "48365bd792a8542f8a833ee468c261106a9dc80d")   # pinned; must match the bootstrap download
 SR = 16000
 MAX_DIAR_S = float(os.environ.get("MAX_DIAR_S", str(3 * 3600)))
-GROUP = 16            # chunks per model.transcribe call (progress granularity)
+GROUP_S = 300.0       # audio per generate call (the processor splits it into <=35 s chunks at quiet points)
+TOK_PER_S = float(os.environ.get("ASR_TOK_PER_S", "40"))   # max_new_tokens budget per second of chunk audio (dense Japanese speech needs > 12)
+REP_CR = float(os.environ.get("ASR_REP_CR", "4.0"))   # chunk text compressing better than this = repetition loop -> dropped
 SENT_END = set("。！？!?．")
 GAP_BREAK = 1.5       # seconds of silence that always ends a segment
 MAX_SEG_S = 25.0      # split very long sentences at a pause / comma
 MIN_RUN_S, MIN_RUN_TOK = 1.0, 3   # a speaker run shorter than this inside a sentence is absorbed into its neighbour
 
-model = None
+model = proc = None
 LOAD_S = None
 lock = threading.Lock()
 PROGRESS = {}
+STATS = {"rep_dropped": 0}
 DIAR = {"ready": False, "info": {}}
 DIAR_URL = "http://127.0.0.1:9001"
 
+def load_audio(path):
+    """-> float32 mono 16 kHz. wav/flac via soundfile, anything else (m4a, mp3, ...) via ffmpeg."""
+    try:
+        a, sr = sf.read(path, dtype="float32", always_2d=True); a = a.mean(1)
+        if sr == SR: return np.ascontiguousarray(a)
+    except Exception:
+        pass
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"], capture_output=True, check=True)
+    return np.frombuffer(r.stdout, dtype=np.float32).copy()
+
+def load_model(model_id):
+    # load from the local snapshot directory: loading by repo id + revision silently falls back to the wrong
+    # alignment_tokenizer (root vocab) and word timestamps then fail with "targets values must be less than the CTC dimension"
+    from huggingface_hub import snapshot_download
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+    path = snapshot_download(model_id, revision=MODEL_REV, local_files_only=True)
+    p = AutoProcessor.from_pretrained(path)
+    assert len(p.alignment_tokenizer) != len(p.tokenizer), "alignment_tokenizer not loaded"
+    m = AutoModelForSpeechSeq2Seq.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda").eval()
+    return p, m
+
+def _cr(t):
+    b = t.encode()
+    return len(b) / max(1, len(zlib.compress(b))) if len(b) >= 60 else 1.0
+
+def _cut_tail_loop(t, min_rep=4, min_len=24):
+    """remove a repetition loop at the end of t (unit of 1-60 chars repeated >= min_rep times), keeping one copy."""
+    best = None
+    for u in range(1, 61):
+        if len(t) < u * min_rep: break
+        unit = t[-u:]; k = 1
+        while len(t) >= (k + 1) * u and t[len(t) - (k + 1) * u:len(t) - k * u] == unit: k += 1
+        if k >= min_rep and k * u >= min_len and (best is None or k * u > best[1]): best = (u, k * u)
+    return t[:len(t) - best[1] + best[0]] if best else t
+
+def _sub(inp, idx, n):
+    """the rows idx of every per-chunk tensor in a processor output."""
+    out = {}
+    for k, v in inp.items():
+        if k == "audio_chunk_index": continue
+        out[k] = v[idx] if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n else v
+    return out
+
 # ---------------- ASR with token timestamps ----------------
+@torch.inference_mode()
+def asr_group(audio):
+    """one generate call over <= GROUP_S of audio -> list of (piece, start, end) relative to the group start."""
+    inp = proc.apply_transcription_request(audio, language="ja").to(model.device, dtype=model.dtype)
+    n_chunks = inp["input_features"].shape[0]
+    mnt = int(min(4096, max(64, TOK_PER_S * min(35.0, len(audio) / SR + 1))))
+    out = model.generate(**inp, return_alignment_logits=True, max_new_tokens=mnt)
+    texts = [t.strip() for t in proc.decode(out.sequences, skip_special_tokens=True)]
+    pad = proc.tokenizer.pad_token_id
+    gen_len = (out.sequences != pad).sum(1).tolist() if pad is not None else [0] * n_chunks
+    bad = [i for i, t in enumerate(texts) if t and (_cr(t) > REP_CR or gen_len[i] >= mnt)]
+    if bad:   # greedy decoding fell into a loop (noise / silence / long aizuchi runs): re-decode those chunks with beam search
+        STATS["rep_redecoded"] = STATS.get("rep_redecoded", 0) + len(bad)
+        sub = _sub(inp, torch.tensor(bad, device=inp["input_features"].device), n_chunks)
+        g2 = model.generate(**sub, num_beams=4, max_new_tokens=mnt)
+        g2 = g2.sequences if hasattr(g2, "sequences") else g2
+        for i, t in zip(bad, proc.decode(g2, skip_special_tokens=True)):
+            texts[i] = t.strip()
+    keep = []
+    for t in texts:
+        t = _cut_tail_loop(t)
+        if t and _cr(t) > REP_CR:   # still a loop after beam search: nothing usable in this chunk
+            STATS["rep_dropped"] += 1; t = ""
+        keep.append(t)
+    if not any(keep): return []
+    ts = proc.align_word_timestamps(keep, out.alignment_logits, inp["attention_mask"], language="ja",
+                                    audio_chunk_index=inp.get("audio_chunk_index"))
+    if isinstance(ts, list): ts = ts[0]
+    al = []
+    for w in ts.get("chunks", []):
+        st, en = w["timestamp"]
+        if w["text"]: al.append((w["text"], float(st), float(en if en is not None else st)))
+    # the timing vocabulary has no punctuation / symbols, so the aligned pieces are not the whole transcript:
+    # walk the decoded text and give every character the timing of the aligned piece it belongs to
+    # (characters between pieces join the previous piece; the text itself is never changed or dropped)
+    full = "".join(keep); toks = []; i = 0
+    for piece, st, en in al:
+        j = full.find(piece, i)
+        if j < 0 or j - i > 24: continue
+        gap = full[i:j]
+        if gap and toks: toks[-1] = (toks[-1][0] + gap, toks[-1][1], toks[-1][2]); gap = ""
+        toks.append((gap + piece, st, en)); i = j + len(piece)
+    if i < len(full):
+        rest = full[i:]
+        if toks: toks[-1] = (toks[-1][0] + rest, toks[-1][1], toks[-1][2])
+        else: toks.append((rest, 0.0, len(audio) / SR))
+    return toks
+
+def _quiet_cut(audio, lo, hi):
+    """sample index of the quietest 50 ms frame in audio[lo:hi]."""
+    seg = audio[lo:hi]; fr = 800; n = len(seg) // fr
+    if n < 2: return hi
+    en = (seg[:n * fr].reshape(n, fr) ** 2).mean(1)
+    return lo + int(np.argmin(en)) * fr + fr // 2
+
 def asr_tokens(audio, req=None):
-    """-> list of (piece, start, end) in absolute seconds, and list of chunk texts."""
-    spans = haas_asr.split_at_quiet_points(audio)
+    """-> list of (piece, start, end) in absolute seconds, and list of group texts.
+    Files up to GROUP_S go in whole (as benchmarked); longer files are cut at a quiet point near every GROUP_S."""
     toks, texts = [], []
-    done = 0
-    for g in range(0, len(spans), GROUP):
-        grp = spans[g:g + GROUP]
-        chunks = [audio[s:e] for s, e in grp]
-        try:
-            hyps = model.transcribe(chunks, batch_size=64, timestamps=True, verbose=False)
-        except Exception:
-            traceback.print_exc()   # timestamps unavailable: plain text, one token per chunk
-            hyps = model.transcribe(chunks, batch_size=64, verbose=False)
-        for (s, e), h in zip(grp, hyps):
+    step = int(GROUP_S * SR); s = 0
+    while s < len(audio):
+        e = len(audio) if len(audio) - s <= step else _quiet_cut(audio, s + step - 15 * SR, s + step)
+        seg = audio[s:e]
+        if len(seg) >= SR // 10:
             off = s / SR
-            texts.append(h.text.strip())
-            try:
-                ct = [(c["char"][0] if isinstance(c["char"], list) else c["char"], float(c["start"]), float(c["end"])) for c in h.timestamp["char"]]
-                ct = [c for c in ct if c[0]]
-                # the model emits its word-start marker at frame 0 of each chunk, which glues the first word to t=0:
-                # if a long silence follows it, move that token to just before the next one
-                if len(ct) > 1 and ct[1][1] - ct[0][2] > 0.5:
-                    d = ct[0][2] - ct[0][1]; ct[0] = (ct[0][0], ct[1][1] - d, ct[1][1])
-                for p, cs, ce in ct:
-                    toks.append((p, off + cs, off + ce))
-            except Exception:
-                if h.text.strip(): toks.append((h.text.strip(), off, e / SR))
-        done = grp[-1][1]
-        if req: PROGRESS[req] = round(done / SR, 2)
+            g = asr_group(seg)
+            toks += [(p, off + a, off + b) for p, a, b in g]
+            texts.append("".join(p for p, _, _ in g))
+        s = e
+        if req: PROGRESS[req] = round(s / SR, 2)
     return toks, texts
 
 # ---------------- diarization ----------------
@@ -233,7 +324,7 @@ def _nvidia_stats():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "load_s": LOAD_S, "diar_ready": DIAR["ready"], "diar_model": DIAR.get("model") or DIAR["info"].get("model"), "diar_info": DIAR["info"]}
+    return {"ok": True, "model": MODEL_ID, "rep_dropped": STATS["rep_dropped"], "rep_redecoded": STATS.get("rep_redecoded", 0), "load_s": LOAD_S, "diar_ready": DIAR["ready"], "diar_model": DIAR.get("model") or DIAR["info"].get("model"), "diar_info": DIAR["info"]}
 
 @app.get("/stats")
 async def stats(authorization: str = Header("")):
@@ -259,7 +350,7 @@ async def transcribe(request: Request, ext: str = "wav", diarize: int = 0, req: 
 def transcribe_sync(raw, ext, diarize, req):
     with tempfile.NamedTemporaryFile(suffix="." + ext) as f:
         f.write(raw); f.flush()
-        audio = haas_asr.load_audio(f.name)
+        audio = load_audio(f.name)
     del raw
     dur = len(audio) / SR
     t = time.time()
@@ -293,11 +384,10 @@ diarize_fn = diarize
 
 if __name__ == "__main__":
     t0 = time.time()
-    model = haas_asr.load_model("dena-ai/Haas-ja-v1.0-dialogue")
+    proc, model = load_model("CohereLabs/cohere-transcribe-2.0")   # the status page reads the model id from this call
     LOAD_S = round(time.time() - t0, 1)
     try:  # warm up CUDA kernels (incl. the timestamp path) so the first real request is fast
-        model.transcribe([np.zeros(SR * 2, dtype=np.float32)], timestamps=True, verbose=False)
-        model.transcribe([np.zeros(SR * 2, dtype=np.float32)], verbose=False)
+        asr_group(np.zeros(SR * 2, dtype=np.float32)); asr_group((np.random.randn(SR * 40) * 0.01).astype(np.float32))
     except Exception as e:
         print("warmup skipped:", e, flush=True)
     uvicorn.run(app, host="127.0.0.1", port=9000, log_level="warning")

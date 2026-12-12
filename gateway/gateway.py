@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible STT gateway: spins up a Colab L4 runtime on demand running Haas-ja-v1.0.
+"""OpenAI-compatible STT gateway: spins up a Colab L4 runtime on demand running Cohere Transcribe 2.0 (2B).
 
 Transports to the runtime:
   ts   (primary)  runtime joins the tailnet (userspace networking + `tailscale serve`), gateway POSTs audio directly.
@@ -140,9 +140,11 @@ async def aio(fn, *a): return await asyncio.get_running_loop().run_in_executor(P
 BOOTSTRAP = r"""#!/bin/bash
 # runs inside the Colab runtime, detached. Everything in parallel; markers in /content/*.done
 cd /content
-( git clone -q https://github.com/third-intelligence/Haas-ASR.git && cd Haas-ASR && git checkout -q acc614f68769dcbfae9dba96b48439c4a66295af && uv sync -q \
-  && uv pip install -q --python .venv/bin/python fastapi uvicorn && echo ok > /content/env.done ) > /content/env.log 2>&1 || echo fail > /content/env.done &
-( python3 -c "from huggingface_hub import snapshot_download as s; s('dena-ai/Haas-ja-v1.0-dialogue')" && echo ok > /content/model.done ) > /content/model.log 2>&1 || echo fail > /content/model.done &
+# ASR: Cohere Transcribe 2.0 (transformers main, pinned commit; model revision pinned too)
+( uv venv -q --python 3.12 /content/cenv \
+  && uv pip install -q --python /content/cenv/bin/python "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@62de98cebec5c711df6a4286c052b12419661d11" fastapi uvicorn soundfile \
+  && echo ok > /content/env.done ) > /content/env.log 2>&1 || echo fail > /content/env.done &
+( python3 -c "from huggingface_hub import snapshot_download as s; s('CohereLabs/cohere-transcribe-2.0', revision='48365bd792a8542f8a833ee468c261106a9dc80d')" && echo ok > /content/model.done ) > /content/model.log 2>&1 || echo fail > /content/model.done &
 if [ "$DIARIZE" = 1 ]; then
 # diarizer: own venv with the newer NeMo that Nemotron-3-Diarization needs (pinned commit); worker starts as soon as it is installed
 ( uv venv -q --python 3.12 /content/nvenv && mkdir -p /content/Speech && cd /content/Speech && git init -q && git remote add origin https://github.com/NVIDIA-NeMo/Speech.git \
@@ -172,7 +174,7 @@ if [ -n "$WAIT_TRITON" ]; then
   fi
 fi
 if [ "$(cat /content/env.done)" = ok ] && [ "$(cat /content/model.done)" = ok ]; then
-  cd /content/Haas-ASR && HF_HUB_OFFLINE=1 nohup .venv/bin/python /content/runtime_server.py > /content/runtime_server.log 2>&1 &
+  cd /content && HF_HUB_OFFLINE=1 nohup /content/cenv/bin/python /content/runtime_server.py > /content/runtime_server.log 2>&1 &
 fi
 wait
 """

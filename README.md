@@ -13,7 +13,7 @@ Auday (iPhone) --Tailscale--> stt-gateway (:8090, API-key auth, /v1/audio/transc
                                    |  Colab API: create L4 runtime on demand, push runtime_server.py
                                    v
                          Colab L4 runtime  (joins the tailnet as a tag:colab node)
-                           runtime_server.py : dena-ai/Haas-ja-v1.0-dialogue ASR, word timestamps
+                           runtime_server.py : CohereLabs/cohere-transcribe-2.0 (2B) ASR, word timestamps
                            diar_worker.py    : diarization with nvidia/Nemotron-3-Diarization
 ```
 
@@ -23,6 +23,11 @@ Auday (iPhone) --Tailscale--> stt-gateway (:8090, API-key auth, /v1/audio/transc
 - **No GPU available:** Colab's `Precondition check failed` (no L4 free) is retried at 15 / 30 / 60 s intervals, up to 300 s in total.
 - **Async jobs:** the Auday app submits a job and polls `POST /jobs/{id}/status` / `GET /jobs/{id}/result` (also under `/v1/jobs` and `/v1/audio/transcriptions/jobs`). Finished results are written to `outbox/`.
 - **Drive archive:** `drive-upload/upload_drive.py` (`stt-drive-upload`) watches the outbox and saves each result JSON to Google Drive in `YYYY/MM/DD` folders based on the recording date in **JST**.
+- **ASR model:** `CohereLabs/cohere-transcribe-2.0` (2B), run through a pinned `transformers` commit, with the language set to `language="ja"`. It replaced `dena-ai/Haas-ja-v1.0-dialogue` on 2026-12-11.
+  - The model is loaded from the local snapshot directory, not by repo id + revision. Loading by repo id silently falls back to the wrong `alignment_tokenizer` (root vocab), and word timestamps then fail with a CTC dimension error. Loading checks that the alignment tokenizer was picked up.
+  - Repetition-loop guard: each chunk gets a `max_new_tokens` budget scaled to its audio length (`ASR_TOK_PER_S`, default 40 per second). A chunk whose output hit that cap, or whose text compresses suspiciously well (a repetition loop, typical on noise / silence), is decoded again with beam search (`num_beams=4`). A loop left at the end of the text is trimmed, and a chunk that is still a loop is dropped.
+  - Timestamps: the timing vocabulary has no punctuation or symbols, so after alignment every character of the decoded text, punctuation included, gets the timing of the aligned piece it belongs to. The text itself is never changed or dropped.
+  - The model is loaded with the literal call `load_model("CohereLabs/cohere-transcribe-2.0")`, so `stt-status` picks up and displays the model name automatically.
 - **Status page:** `status/status.py` (`stt-status`, port 8001) reads the gateway's `/health` and shows state, remaining runtime time, compute units, and VRAM / GPU utilization. It is read-only, except for an optional "pre-warm" button.
 
 ## Layout
@@ -72,7 +77,7 @@ Never commit `api_key`, `ts_colab_authkey`, `*oauth*.json`, `runtime_state.json`
 
 ## Notes
 
-- The ASR stack (Haas-ASR) and models (`dena-ai/Haas-ja-v1.0-dialogue`, `nvidia/Nemotron-3-Diarization`) are third-party; check their licenses.
+- The ASR model (`CohereLabs/cohere-transcribe-2.0`), `transformers`, and the diarization model (`nvidia/Nemotron-3-Diarization`) are third-party; check their licenses.
 - The hallucination post-filter ships with a tiny default list; add your own fragments via `STT_HALLU_LEX`.
 - Tested only in the author's setup. Expect to read the code.
 
@@ -84,6 +89,6 @@ MIT, see [LICENSE](LICENSE).
 
 ## 日本語の要約
 
-Auday（iPhone）などから使える、OpenAI互換の自前文字起こしサーバーです。リクエストが来たときだけ Colab の L4 ランタイムを作り、日本語ASR（Haas-ja-v1.0-dialogue、単語単位のタイムスタンプ）と話者分離（Nemotron-3-Diarization）を動かし、10分使われなければランタイムを削除します。ランタイムは Tailscale の `tag:colab` ノードとして参加し、ゲートウェイが音声を直接送ります（だめな場合は `execute_code` でbase64送信）。L4が空いていないときは15/30/60秒間隔で最大300秒リトライします。結果は非同期ジョブで返し、`outbox` に書いたJSONを `stt-drive-upload` が録音日（JST）の `年/月/日` フォルダで Google Drive に保存します。`stt-status`（:8001）は状態・残り時間・コンピュートユニット・VRAM/GPU使用率を表示します。
+Auday（iPhone）などから使える、OpenAI互換の自前文字起こしサーバーです。リクエストが来たときだけ Colab の L4 ランタイムを作り、日本語ASR（Cohere Transcribe 2.0（2B）、単語単位のタイムスタンプ）と話者分離（Nemotron-3-Diarization）を動かし、10分使われなければランタイムを削除します。ランタイムは Tailscale の `tag:colab` ノードとして参加し、ゲートウェイが音声を直接送ります（だめな場合は `execute_code` でbase64送信）。L4が空いていないときは15/30/60秒間隔で最大300秒リトライします。結果は非同期ジョブで返し、`outbox` に書いたJSONを `stt-drive-upload` が録音日（JST）の `年/月/日` フォルダで Google Drive に保存します。`stt-status`（:8001）は状態・残り時間・コンピュートユニット・VRAM/GPU使用率を表示します。
 
 Colab の非公式なMCP/APIと、自分自身の Colab 契約に依存する個人プロジェクトで、無保証・サポートなしです。セットアップ手順は上の Setup を参照してください。

@@ -17,19 +17,32 @@ MODEL_ID = os.environ.get("ASR_MODEL", "CohereLabs/cohere-transcribe-2.0")
 MODEL_REV = os.environ.get("ASR_REV", "48365bd792a8542f8a833ee468c261106a9dc80d")   # pinned; must match the bootstrap download
 SR = 16000
 MAX_DIAR_S = float(os.environ.get("MAX_DIAR_S", str(3 * 3600)))
-GROUP_S = 300.0       # audio per generate call (the processor splits it into <=35 s chunks at quiet points)
-TOK_PER_S = float(os.environ.get("ASR_TOK_PER_S", "40"))   # max_new_tokens budget per second of chunk audio (dense Japanese speech needs > 12)
-REP_CR = float(os.environ.get("ASR_REP_CR", "4.0"))   # chunk text compressing better than this = repetition loop -> dropped
+TRANSCRIPT_MODE = os.environ.get("ASR_TRANSCRIPT_MODE", "clean")   # "clean" (suppresses filler-induced loops) or "verbatim"
+USE_VAD = os.environ.get("ASR_VAD", "1") == "1"
+VAD_THRESHOLD = float(os.environ.get("ASR_VAD_THRESHOLD", "0.35"))
+VAD_MIN_SILENCE_MS = int(os.environ.get("ASR_VAD_MIN_SILENCE_MS", "350"))
+VAD_PAD_S = float(os.environ.get("ASR_VAD_PAD_S", "0.25"))
+VAD_MAX_GAP_S = float(os.environ.get("ASR_VAD_MAX_GAP_S", "3.0"))   # do not merge across silences longer than this
+MAX_CHUNK_S = min(33.0, float(os.environ.get("ASR_MAX_CHUNK_S", "28.0")))   # <35 s so the processor's energy splitter never fires
+BATCH_CHUNKS = max(1, int(os.environ.get("ASR_BATCH_CHUNKS", "8")))   # max chunks per generate() call (VRAM cap + smooth progress)
+TOK_PER_S = float(os.environ.get("ASR_TOK_PER_S", "35"))   # per-chunk max_new_tokens budget per second of audio
+REP_CR = float(os.environ.get("ASR_REP_CR", "2.6"))        # windowed/overall CR above this triggers retry decode
+DROP_CR = float(os.environ.get("ASR_DROP_CR", "3.2"))      # still above this after retry + split + trim -> drop chunk
+REP_WIN_CHARS = int(os.environ.get("ASR_REP_WIN_CHARS", "80"))
+RETRY_REP_PENALTY = float(os.environ.get("ASR_RETRY_REP_PENALTY", "1.10"))
+RETRY_NO_REPEAT_NGRAM = int(os.environ.get("ASR_RETRY_NO_REPEAT_NGRAM", "6"))
 SENT_END = set("。！？!?．")
+SNAP_PUNCT = set("、。！？!?．,.")
 GAP_BREAK = 1.5       # seconds of silence that always ends a segment
 MAX_SEG_S = 25.0      # split very long sentences at a pause / comma
 MIN_RUN_S, MIN_RUN_TOK = 1.0, 3   # a speaker run shorter than this inside a sentence is absorbed into its neighbour
+SPK_SNAP_S = float(os.environ.get("ASR_SPK_SNAP_S", "0.4"))   # snap speaker splits to nearby pause/punctuation
 
-model = proc = None
+model = proc = vad_model = vad_get_ts = None
 LOAD_S = None
 lock = threading.Lock()
 PROGRESS = {}
-STATS = {"rep_dropped": 0}
+STATS = {"rep_dropped": 0, "rep_redecoded": 0, "rep_split_rescued": 0}
 DIAR = {"ready": False, "info": {}}
 DIAR_URL = "http://127.0.0.1:9001"
 
@@ -54,19 +67,91 @@ def load_model(model_id):
     m = AutoModelForSpeechSeq2Seq.from_pretrained(path, dtype=torch.bfloat16, device_map="cuda").eval()
     return p, m
 
+def load_vad():
+    """Load bundled offline Silero VAD if enabled and installed; returns (model, get_speech_timestamps) or (None, None)."""
+    if not USE_VAD:
+        return None, None
+    try:
+        from silero_vad import load_silero_vad, get_speech_timestamps
+        return load_silero_vad(), get_speech_timestamps
+    except Exception as e:
+        print("silero-vad unavailable, falling back to energy chunking:", e, flush=True)
+        return None, None
+
 def _cr(t):
     b = t.encode()
     return len(b) / max(1, len(zlib.compress(b))) if len(b) >= 60 else 1.0
 
-def _cut_tail_loop(t, min_rep=4, min_len=24):
-    """remove a repetition loop at the end of t (unit of 1-60 chars repeated >= min_rep times), keeping one copy."""
-    best = None
-    for u in range(1, 61):
-        if len(t) < u * min_rep: break
-        unit = t[-u:]; k = 1
-        while len(t) >= (k + 1) * u and t[len(t) - (k + 1) * u:len(t) - k * u] == unit: k += 1
-        if k >= min_rep and k * u >= min_len and (best is None or k * u > best[1]): best = (u, k * u)
-    return t[:len(t) - best[1] + best[0]] if best else t
+def _max_win_cr(t, win=REP_WIN_CHARS, step=25):
+    """Max compression ratio across the whole string and sliding windows (catches partial-chunk loops)."""
+    m = _cr(t)
+    if len(t) > win:
+        for i in range(0, len(t) - win + 1, step):
+            m = max(m, _cr(t[i:i + win]))
+        m = max(m, _cr(t[-win:]))
+    return m
+
+_INLINE_LOOP_RE = re.compile(r"(.{1,40}?)\1{3,}")
+_TRAILING_PUNC_RE = re.compile(r"([、。！？!?.,…・\s]+)$")
+
+def _is_word_unit(u):
+    return any(c.isalpha() or ("\u3040" <= c <= "\u30ff") or ("\u4e00" <= c <= "\u9fff") for c in u)
+
+def _has_inline_loop(t, min_chars=16):
+    """True if t contains any word-bearing unit (1-40 chars) repeated >= 4 times spanning >= min_chars."""
+    for m in _INLINE_LOOP_RE.finditer(t):
+        if len(m.group(0)) >= min_chars and _is_word_unit(m.group(1)):
+            return True
+    return False
+
+def _is_loop(t, cr_thresh=REP_CR):
+    return bool(t) and (_max_win_cr(t) > cr_thresh or _has_inline_loop(t))
+
+def _cut_tail_loop(t, min_rep=4, min_len=16):
+    """Remove a repetition loop at the end of t, tolerating trailing punctuation and a partial final copy."""
+    if not t:
+        return t
+    m_punc = _TRAILING_PUNC_RE.search(t)
+    trail_punc = m_punc.group(1) if m_punc else ""
+    core = t[:m_punc.start()] if m_punc else t
+    best = None   # (cut_end_index, removed_len)
+    max_partial = min(12, len(core))
+    for p in range(0, max_partial + 1):
+        base = core[:len(core) - p]
+        rem = core[len(core) - p:]
+        for u in range(1, 61):
+            if len(base) < u * min_rep:
+                break
+            unit = base[-u:]
+            if p and (p >= u or not unit.startswith(rem)):
+                continue
+            if not _is_word_unit(unit):
+                continue
+            k = 1
+            while len(base) >= (k + 1) * u and base[len(base) - (k + 1) * u:len(base) - k * u] == unit:
+                k += 1
+            total = k * u + p
+            if k >= min_rep and total >= min_len:
+                if best is None or total > best[1]:
+                    best = (len(base) - k * u + u, total)
+    if not best:
+        return t
+    trimmed = core[:best[0]].rstrip("、, 　")
+    keep_punc = "".join(c for c in trail_punc if c in SENT_END)[:1]
+    if keep_punc and trimmed and trimmed[-1] not in SENT_END:
+        trimmed += keep_punc
+    return trimmed
+
+def _trim_loops(t):
+    """Trim tail loops (with trailing punctuation / partial copy) first, then any inline repetition runs."""
+    if not t:
+        return t
+    t = _cut_tail_loop(t)
+    def _repl(m):
+        if len(m.group(0)) >= 20 and _is_word_unit(m.group(1)):
+            return m.group(1)
+        return m.group(0)
+    return _INLINE_LOOP_RE.sub(_repl, t)
 
 def _sub(inp, idx, n):
     """the rows idx of every per-chunk tensor in a processor output."""
@@ -76,77 +161,208 @@ def _sub(inp, idx, n):
         out[k] = v[idx] if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n else v
     return out
 
-# ---------------- ASR with token timestamps ----------------
-@torch.inference_mode()
-def asr_group(audio):
-    """one generate call over <= GROUP_S of audio -> list of (piece, start, end) relative to the group start."""
-    inp = proc.apply_transcription_request(audio, language="ja").to(model.device, dtype=model.dtype)
-    n_chunks = inp["input_features"].shape[0]
-    mnt = int(min(4096, max(64, TOK_PER_S * min(35.0, len(audio) / SR + 1))))
-    out = model.generate(**inp, return_alignment_logits=True, max_new_tokens=mnt)
-    texts = [t.strip() for t in proc.decode(out.sequences, skip_special_tokens=True)]
-    pad = proc.tokenizer.pad_token_id
-    gen_len = (out.sequences != pad).sum(1).tolist() if pad is not None else [0] * n_chunks
-    bad = [i for i, t in enumerate(texts) if t and (_cr(t) > REP_CR or gen_len[i] >= mnt)]
-    if bad:   # greedy decoding fell into a loop (noise / silence / long aizuchi runs): re-decode those chunks with beam search
-        STATS["rep_redecoded"] = STATS.get("rep_redecoded", 0) + len(bad)
-        sub = _sub(inp, torch.tensor(bad, device=inp["input_features"].device), n_chunks)
-        g2 = model.generate(**sub, num_beams=4, max_new_tokens=mnt)
-        g2 = g2.sequences if hasattr(g2, "sequences") else g2
-        for i, t in zip(bad, proc.decode(g2, skip_special_tokens=True)):
-            texts[i] = t.strip()
-    keep = []
-    for t in texts:
-        t = _cut_tail_loop(t)
-        if t and _cr(t) > REP_CR:   # still a loop after beam search: nothing usable in this chunk
-            STATS["rep_dropped"] += 1; t = ""
-        keep.append(t)
-    if not any(keep): return []
-    ts = proc.align_word_timestamps(keep, out.alignment_logits, inp["attention_mask"], language="ja",
-                                    audio_chunk_index=inp.get("audio_chunk_index"))
-    if isinstance(ts, list): ts = ts[0]
-    al = []
-    for w in ts.get("chunks", []):
-        st, en = w["timestamp"]
-        if w["text"]: al.append((w["text"], float(st), float(en if en is not None else st)))
-    # the timing vocabulary has no punctuation / symbols, so the aligned pieces are not the whole transcript:
-    # walk the decoded text and give every character the timing of the aligned piece it belongs to
-    # (characters between pieces join the previous piece; the text itself is never changed or dropped)
-    full = "".join(keep); toks = []; i = 0
-    for piece, st, en in al:
-        j = full.find(piece, i)
-        if j < 0 or j - i > 24: continue
-        gap = full[i:j]
-        if gap and toks: toks[-1] = (toks[-1][0] + gap, toks[-1][1], toks[-1][2]); gap = ""
-        toks.append((gap + piece, st, en)); i = j + len(piece)
-    if i < len(full):
-        rest = full[i:]
-        if toks: toks[-1] = (toks[-1][0] + rest, toks[-1][1], toks[-1][2])
-        else: toks.append((rest, 0.0, len(audio) / SR))
+def _quiet_cut(audio, lo, hi, win_ms=250):
+    """Sample index of the quietest sliding window (default 250 ms) in audio[lo:hi].
+    A 250 ms window avoids slicing inside Japanese geminate/plosive closures (50-100 ms)."""
+    lo = max(0, int(lo)); hi = min(len(audio), int(hi))
+    seg = audio[lo:hi]
+    win = max(800, int(SR * win_ms / 1000))
+    hop = max(160, win // 4)
+    if len(seg) < win + hop:
+        return hi
+    sq = seg.astype(np.float64) ** 2
+    cs = np.concatenate(([0.0], np.cumsum(sq)))
+    starts = np.arange(0, len(seg) - win + 1, hop)
+    en = (cs[starts + win] - cs[starts]) / win
+    best = int(starts[int(np.argmin(en))])
+    return lo + best + win // 2
+
+def _split_long_span(audio, s, e, max_samples):
+    """Split a single continuous [s, e) span into chunks <= max_samples at quiet 250 ms windows."""
+    out = []
+    while e - s > max_samples:
+        lo = s + int(max_samples * 0.65)
+        hi = s + max_samples
+        cut = _quiet_cut(audio, lo, hi, win_ms=250)
+        if cut <= s + SR // 2 or cut >= e - SR // 4:
+            cut = s + max_samples
+        out.append((s, cut))
+        s = cut
+    if e - s >= SR // 10:
+        out.append((s, e))
+    return out
+
+def vad_chunks(audio):
+    """Split 16 kHz mono audio into speech-aligned (start_sample, end_sample) chunks <= MAX_CHUNK_S.
+    Uses offline Silero VAD when available so non-speech/silence is skipped and cuts land on real pauses."""
+    n = len(audio)
+    max_s = int(MAX_CHUNK_S * SR)
+    if n < SR // 10:
+        return []
+    if vad_model is None or vad_get_ts is None:
+        return _split_long_span(audio, 0, n, max_s)
+    raw_spans = vad_get_ts(
+        torch.from_numpy(audio),
+        vad_model,
+        sampling_rate=SR,
+        threshold=VAD_THRESHOLD,
+        min_silence_duration_ms=VAD_MIN_SILENCE_MS,
+        min_speech_duration_ms=200,
+        speech_pad_ms=int(VAD_PAD_S * 1000),
+    )
+    if not raw_spans:
+        return []
+    max_gap = int(VAD_MAX_GAP_S * SR)
+    merged = []   # list of [s, e]
+    for sp in raw_spans:
+        s = max(0, int(sp["start"])); e = min(n, int(sp["end"]))
+        if e - s < SR // 10:
+            continue
+        if merged:
+            ps, pe = merged[-1]
+            # Merge into current chunk if within max duration and separated by a short pause (or overlapping padding)
+            if e - ps <= max_s and s - pe <= max_gap:
+                merged[-1][1] = max(pe, e)
+                continue
+            # Avoid duplicating speech when speech_pad_ms causes overlap across a chunk boundary
+            if s < pe:
+                mid = (pe + s) // 2
+                merged[-1][1] = mid
+                s = mid
+        merged.append([s, e])
+    chunks = []
+    for s, e in merged:
+        if e - s >= SR // 10:
+            chunks.extend(_split_long_span(audio, s, e, max_s))
+    return chunks
+
+def _align_chunk_text(text, al_chunks, chunk_dur):
+    """Map CTC-aligned pieces (which omit punctuation/symbols) back onto one chunk's decoded text.
+    Per-chunk scoping + bounded lookahead prevents a single mismatch from cascade-skipping the rest."""
+    al = [(w["text"], float(w["timestamp"][0]), float(w["timestamp"][1] if w["timestamp"][1] is not None else w["timestamp"][0]))
+          for w in al_chunks if w.get("text")]
+    toks = []; i = 0
+    for idx, (piece, st, en) in enumerate(al):
+        j = text.find(piece, i)
+        if j < 0:
+            continue
+        if j - i > 24:
+            # Allow re-syncing past a longer non-aligned span (digits/symbols/trimmed region) if the next piece also matches
+            if j - i > 96:
+                continue
+            if idx + 1 < len(al):
+                nxt = text.find(al[idx + 1][0], j + len(piece))
+                if nxt < 0 or nxt - (j + len(piece)) > 24:
+                    continue
+        gap = text[i:j]
+        if gap and toks:
+            toks[-1] = (toks[-1][0] + gap, toks[-1][1], toks[-1][2])
+            gap = ""
+        toks.append((gap + piece, st, en))
+        i = j + len(piece)
+    if i < len(text):
+        rest = text[i:]
+        if toks:
+            toks[-1] = (toks[-1][0] + rest, toks[-1][1], toks[-1][2])
+        else:
+            toks.append((rest, 0.0, chunk_dur))
     return toks
 
-def _quiet_cut(audio, lo, hi):
-    """sample index of the quietest 50 ms frame in audio[lo:hi]."""
-    seg = audio[lo:hi]; fr = 800; n = len(seg) // fr
-    if n < 2: return hi
-    en = (seg[:n * fr].reshape(n, fr) ** 2).mean(1)
-    return lo + int(np.argmin(en)) * fr + fr // 2
+def _decode_batch(seqs):
+    res = proc.decode(seqs, skip_special_tokens=True)
+    return [res.strip()] if isinstance(res, str) else [t.strip() for t in res]
+
+# ---------------- ASR with token timestamps ----------------
+@torch.inference_mode()
+def asr_batch(audio, spans, depth=0):
+    """One batched generate call over speech spans [(s, e), ...] -> list of (piece, abs_start, abs_end).
+    Each span is <= MAX_CHUNK_S (<35 s) so the processor produces one row per span without energy re-splitting."""
+    if not spans:
+        return []
+    segs = [audio[s:e] for s, e in spans]
+    n_chunks = len(segs)
+    req_kwargs = {"language": "ja"}
+    if TRANSCRIPT_MODE in ("clean", "verbatim"):
+        req_kwargs["transcript_mode"] = TRANSCRIPT_MODE
+    inp = proc.apply_transcription_request(segs, **req_kwargs).to(model.device, dtype=model.dtype)
+    budgets = [int(min(2048, max(64, TOK_PER_S * (len(seg) / SR + 1.0)))) for seg in segs]
+    mnt = max(budgets)
+    out = model.generate(**inp, return_alignment_logits=True, max_new_tokens=mnt)
+    texts = _decode_batch(out.sequences)
+    pad = proc.tokenizer.pad_token_id
+    prompt_len = inp["decoder_input_ids"].shape[1] if "decoder_input_ids" in inp else 0
+    gen_ids = out.sequences[:, prompt_len:]
+    gen_len = (gen_ids != pad).sum(1).tolist() if pad is not None else [gen_ids.shape[1]] * n_chunks
+    bad = [i for i, t in enumerate(texts) if t and (_is_loop(t, REP_CR) or gen_len[i] >= budgets[i])]
+    if bad:   # greedy decoding looped or hit budget: re-decode with beam search + gentle anti-repetition constraints
+        STATS["rep_redecoded"] = STATS.get("rep_redecoded", 0) + len(bad)
+        sub = _sub(inp, torch.tensor(bad, device=inp["input_features"].device), n_chunks)
+        retry_mnt = max(budgets[i] for i in bad)
+        g2 = model.generate(
+            **sub,
+            num_beams=4,
+            max_new_tokens=retry_mnt,
+            repetition_penalty=RETRY_REP_PENALTY,
+            no_repeat_ngram_size=RETRY_NO_REPEAT_NGRAM,
+        )
+        g2 = g2.sequences if hasattr(g2, "sequences") else g2
+        for i, t in zip(bad, _decode_batch(g2)):
+            texts[i] = t
+    keep = [""] * n_chunks
+    split_toks = {}
+    for i, t in enumerate(texts):
+        s, e = spans[i]
+        trimmed = _trim_loops(t)
+        collapsed = bool(t) and len(t) >= 30 and len(trimmed) < len(t) * 0.5
+        still_bad = bool(trimmed) and (_max_win_cr(trimmed) > DROP_CR or _has_inline_loop(trimmed))
+        if still_bad or collapsed:
+            # Before dropping or keeping a tiny stub from a collapsed loop, split at a 250 ms quiet window and retry once
+            if depth == 0 and (e - s) >= int(6.0 * SR):
+                cut = _quiet_cut(audio, s + int((e - s) * 0.35), s + int((e - s) * 0.65), win_ms=250)
+                if cut > s + SR and e - cut > SR:
+                    rescued = asr_batch(audio, [(s, cut), (cut, e)], depth=1)
+                    if rescued:
+                        STATS["rep_split_rescued"] = STATS.get("rep_split_rescued", 0) + 1
+                        split_toks[i] = rescued
+                        continue
+            if still_bad or (collapsed and len(trimmed) < 8):
+                STATS["rep_dropped"] += 1
+                keep[i] = ""
+                continue
+        keep[i] = trimmed
+    ts_list = None
+    if any(keep):
+        ts_list = proc.align_word_timestamps(keep, out.alignment_logits, inp["attention_mask"], language="ja")
+        if isinstance(ts_list, dict):
+            ts_list = [ts_list]
+    toks = []
+    for i, (s, e) in enumerate(spans):
+        if i in split_toks:
+            toks.extend(split_toks[i])
+            continue
+        if not keep[i]:
+            continue
+        off = s / SR
+        al_chunks = ts_list[i].get("chunks", []) if ts_list and i < len(ts_list) else []
+        ctoks = _align_chunk_text(keep[i], al_chunks, (e - s) / SR)
+        toks.extend((p, off + a, off + b) for p, a, b in ctoks)
+    return toks
 
 def asr_tokens(audio, req=None):
-    """-> list of (piece, start, end) in absolute seconds, and list of group texts.
-    Files up to GROUP_S go in whole (as benchmarked); longer files are cut at a quiet point near every GROUP_S."""
+    """-> list of (piece, start, end) in absolute seconds, and list of batch texts."""
+    spans = vad_chunks(audio)
+    if not spans:
+        if req:
+            PROGRESS[req] = round(len(audio) / SR, 2)
+        return [], []
     toks, texts = [], []
-    step = int(GROUP_S * SR); s = 0
-    while s < len(audio):
-        e = len(audio) if len(audio) - s <= step else _quiet_cut(audio, s + step - 15 * SR, s + step)
-        seg = audio[s:e]
-        if len(seg) >= SR // 10:
-            off = s / SR
-            g = asr_group(seg)
-            toks += [(p, off + a, off + b) for p, a, b in g]
-            texts.append("".join(p for p, _, _ in g))
-        s = e
-        if req: PROGRESS[req] = round(s / SR, 2)
+    for i in range(0, len(spans), BATCH_CHUNKS):
+        batch = spans[i:i + BATCH_CHUNKS]
+        g = asr_batch(audio, batch)
+        toks.extend(g)
+        texts.append("".join(p for p, _, _ in g))
+        if req:
+            PROGRESS[req] = round(batch[-1][1] / SR, 2)
     return toks, texts
 
 # ---------------- diarization ----------------
@@ -182,7 +398,7 @@ def diarize(audio):
 
 # ---------------- segment building ----------------
 def sentences(toks):  # toks: list of (piece, start, end, spk)
-    """split tokens into sentence-like groups: after 。！？, at long pauses, and at pauses/commas in overlong runs."""
+    """split tokens into sentence-like groups: after 。！？, at long pauses, and at pauses (or commas if very long)."""
     out, cur = [], []
     for i, t in enumerate(toks):
         cur.append(t)
@@ -191,8 +407,10 @@ def sentences(toks):  # toks: list of (piece, start, end, spk)
         if piece and piece[-1] in SENT_END: end_here = True
         if i + 1 < len(toks):
             gap = toks[i + 1][1] - t[2]
+            dur = cur[-1][2] - cur[0][1]
             if gap > GAP_BREAK: end_here = True
-            elif cur[-1][2] - cur[0][1] > MAX_SEG_S * 0.6 and (gap > 0.5 or piece.endswith("、")): end_here = True
+            elif dur > MAX_SEG_S * 0.6 and gap > 0.45: end_here = True
+            elif dur > MAX_SEG_S and (gap > 0.25 or piece.endswith("、")): end_here = True
         if end_here: out.append(cur); cur = []
     if cur: out.append(cur)
     return out
@@ -242,6 +460,27 @@ def split_by_speaker(sent, spk):
         while k + 1 < len(runs):
             if runs[k][0] == runs[k + 1][0]: runs[k] = [runs[k][0], runs[k][1], runs[k + 1][2]]; del runs[k + 1]
             else: k += 1
+    # Snap speaker transitions to a nearby pause or punctuation so diarization jitter does not slice mid-word
+    for m in range(len(runs) - 1):
+        idx = runs[m][2]
+        lo = max(runs[m][1] + 1, idx - 4)
+        hi = min(runs[m + 1][2] - 1, idx + 4)
+        ref_t = sent[idx][1]
+        best_idx, best_score = idx, 0.0
+        for c in range(lo, hi + 1):
+            if abs(sent[c][1] - ref_t) > SPK_SNAP_S:
+                continue
+            gap = max(0.0, sent[c][1] - sent[c - 1][2])
+            prev_p = sent[c - 1][0].rstrip()
+            punc = 1.0 if (prev_p and prev_p[-1] in SNAP_PUNCT) else 0.0
+            if gap < 0.20 and not punc:
+                continue
+            score = (2.0 if punc else 0.0) + min(gap, 1.0) * 2.0 - abs(c - idx) * 0.15
+            if score > best_score:
+                best_score, best_idx = score, c
+        if best_idx != idx:
+            runs[m][2] = best_idx
+            runs[m + 1][1] = best_idx
     return [(r[0], sent[r[1]:r[2]]) for r in runs]
 
 def build_segments(toks, dsegs, duration):
@@ -324,7 +563,19 @@ def _nvidia_stats():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": MODEL_ID, "rep_dropped": STATS["rep_dropped"], "rep_redecoded": STATS.get("rep_redecoded", 0), "load_s": LOAD_S, "diar_ready": DIAR["ready"], "diar_model": DIAR.get("model") or DIAR["info"].get("model"), "diar_info": DIAR["info"]}
+    return {
+        "ok": True,
+        "model": MODEL_ID,
+        "transcript_mode": TRANSCRIPT_MODE,
+        "vad_ready": vad_model is not None,
+        "rep_dropped": STATS["rep_dropped"],
+        "rep_redecoded": STATS.get("rep_redecoded", 0),
+        "rep_split_rescued": STATS.get("rep_split_rescued", 0),
+        "load_s": LOAD_S,
+        "diar_ready": DIAR["ready"],
+        "diar_model": DIAR.get("model") or DIAR["info"].get("model"),
+        "diar_info": DIAR["info"],
+    }
 
 @app.get("/stats")
 async def stats(authorization: str = Header("")):
@@ -385,9 +636,15 @@ diarize_fn = diarize
 if __name__ == "__main__":
     t0 = time.time()
     proc, model = load_model("CohereLabs/cohere-transcribe-2.0")   # the status page reads the model id from this call
+    vad_model, vad_get_ts = load_vad()
     LOAD_S = round(time.time() - t0, 1)
     try:  # warm up CUDA kernels (incl. the timestamp path) so the first real request is fast
-        asr_group(np.zeros(SR * 2, dtype=np.float32)); asr_group((np.random.randn(SR * 40) * 0.01).astype(np.float32))
+        w2 = np.zeros(SR * 2, dtype=np.float32)
+        w25 = (np.random.randn(SR * 25) * 0.01).astype(np.float32)
+        asr_batch(w2, [(0, len(w2))]); asr_batch(w25, [(0, len(w25))])
+        if vad_model is not None:
+            vad_chunks(w25)
     except Exception as e:
         print("warmup skipped:", e, flush=True)
+    STATS.update(rep_dropped=0, rep_redecoded=0, rep_split_rescued=0)
     uvicorn.run(app, host="127.0.0.1", port=9000, log_level="warning")

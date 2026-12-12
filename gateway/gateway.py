@@ -142,7 +142,7 @@ BOOTSTRAP = r"""#!/bin/bash
 cd /content
 # ASR: Cohere Transcribe 2.0 (transformers main, pinned commit; model revision pinned too)
 ( uv venv -q --python 3.12 /content/cenv \
-  && uv pip install -q --python /content/cenv/bin/python "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@62de98cebec5c711df6a4286c052b12419661d11" fastapi uvicorn soundfile \
+  && uv pip install -q --python /content/cenv/bin/python "transformers[torch,audio] @ git+https://github.com/huggingface/transformers@62de98cebec5c711df6a4286c052b12419661d11" fastapi uvicorn soundfile silero-vad \
   && echo ok > /content/env.done ) > /content/env.log 2>&1 || echo fail > /content/env.done &
 ( python3 -c "from huggingface_hub import snapshot_download as s; s('CohereLabs/cohere-transcribe-2.0', revision='48365bd792a8542f8a833ee468c261106a9dc80d')" && echo ok > /content/model.done ) > /content/model.log 2>&1 || echo fail > /content/model.done &
 if [ "$DIARIZE" = 1 ]; then
@@ -247,12 +247,13 @@ def setup_runtime(rt: Runtime):
     log.info("runtime %s: starting setup (ts=%s host=%s)", n, use_ts, host)
     # One execute_code call launches the detached bootstrap (kernel start is slow, so keep calls few).
     head, rest = triton_split() if os.path.exists(TRITON) else (b"", b"")
+    asr_env = {k: v for k, v in os.environ.items() if k.startswith("ASR_") and v != ""}
     code = ("import os,subprocess,base64\n"
             + (f"open('/content/triton.part000','wb').write(base64.b64decode('{base64.b64encode(head).decode()}'))\n" if head else "") +
             f"open('/content/runtime_server.py','w').write({RUNTIME_SERVER_SRC!r})\n"
             f"open('/content/diar_worker.py','w').write({DIAR_WORKER_SRC!r})\n"
             f"open('/content/bootstrap.sh','w').write({BOOTSTRAP!r})\n"
-            f"env=dict(os.environ,DIARIZE={"1" if DIARIZE else "0"!r},RT_TOKEN={rt.token!r},TS_AUTHKEY={key!r},TS_HOST={host!r},TS_TAG={TS_TAG!r},WAIT_TRITON={'1' if os.path.exists(TRITON) else ''!r})\n"
+            f"env=dict(os.environ,**{asr_env!r},DIARIZE={'1' if DIARIZE else '0'!r},RT_TOKEN={rt.token!r},TS_AUTHKEY={key!r},TS_HOST={host!r},TS_TAG={TS_TAG!r},WAIT_TRITON={'1' if os.path.exists(TRITON) else ''!r})\n"
             "subprocess.Popen(['bash','/content/bootstrap.sh'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)\n"
             "print('launched')")
     out, _, _ = colab.run_py(n, code)
